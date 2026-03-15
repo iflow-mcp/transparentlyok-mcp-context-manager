@@ -13,7 +13,7 @@ import { ContextRetriever } from './retriever.js';
 const server = new Server(
   {
     name: 'mcp-context-manager',
-    version: '1.0.0',
+    version: '2.2.0',
   },
   {
     capabilities: {
@@ -219,24 +219,6 @@ const tools: Tool[] = [
     },
   },
   {
-    name: 'get_relevant_context',
-    description: 'Get code context relevant to a natural language query. Returns minimal, targeted code snippets.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description: 'Natural language description of what you need context for',
-        },
-        maxTokens: {
-          type: 'number',
-          description: 'Maximum tokens to return (approximate). Default: 4000',
-        },
-      },
-      required: ['query'],
-    },
-  },
-  {
     name: 'get_file_summary',
     description: '⭐ PREFERRED FOR FILE OVERVIEW: Get file structure (exports, functions, classes, imports) without reading full content. Use this INSTEAD OF Read when you need to understand what\'s in a file without seeing implementation details. Saves 90% tokens.',
     inputSchema: {
@@ -379,11 +361,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (stats.skippedLarge > 0) skippedParts.push(`${stats.skippedLarge} too large (>512KB)`);
         if (stats.skippedUnsupported > 0) skippedParts.push(`${stats.skippedUnsupported} unsupported type`);
         const skippedLine = skippedParts.length > 0 ? `\nSkipped: ${skippedParts.join(', ')}` : '';
+
+        // Language breakdown
+        const langBreakdown = Object.entries(stats.languages || {})
+          .sort((a, b) => b[1] - a[1])
+          .map(([lang, count]) => `  ${lang}: ${count} file${count !== 1 ? 's' : ''}`)
+          .join('\n');
+        const langSection = langBreakdown ? `\n\nLanguages detected:\n${langBreakdown}` : '';
+
         return {
           content: [
             {
               type: 'text',
-              text: `Repository indexed successfully.\nFiles: ${stats.totalFiles}\nSymbols: ${stats.totalSymbols}${skippedLine}`,
+              text: `Repository indexed successfully.\nFiles: ${stats.totalFiles}\nSymbols: ${stats.totalSymbols}${skippedLine}${langSection}`,
             },
           ],
         };

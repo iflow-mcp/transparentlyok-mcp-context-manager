@@ -1,8 +1,8 @@
 import { Symbol, FileIndex } from './indexer.js';
 
 /**
- * Advanced search engine with BM25 ranking, fuzzy matching, and intelligent tokenization.
- * Designed to find code even with partial, misspelled, or natural language queries.
+ * Advanced search engine with BM25 ranking, fuzzy matching, phrase boosting,
+ * trigram similarity, and intelligent tokenization.
  */
 
 export interface SearchMatch {
@@ -14,114 +14,150 @@ export interface SearchMatch {
 
 export interface SearchOptions {
   maxResults?: number;
-  fuzzyThreshold?: number; // 0-1, lower = more strict
+  fuzzyThreshold?: number;
   includeCodeBodies?: boolean;
   includeComments?: boolean;
   boostExactMatches?: boolean;
 }
 
 export class CodeSearchEngine {
-  private static readonly BM25_K1 = 1.5; // Term frequency saturation
-  private static readonly BM25_B = 0.75; // Length normalization
+  private static readonly BM25_K1 = 1.5;
+  private static readonly BM25_B = 0.75;
 
   /**
    * Tokenize text intelligently:
-   * - Split by camelCase: "getUserData" → ["get", "user", "data"]
-   * - Split by snake_case: "get_user_data" → ["get", "user", "data"]
-   * - Split by dots: "user.service.ts" → ["user", "service", "ts"]
-   * - Lowercase everything
-   * - Remove common words
+   * - camelCase: "getUserData" → ["get", "user", "data"]
+   * - snake_case / kebab-case: "get_user-data" → ["get", "user", "data"]
+   * - dots / slashes: "user.service.ts" → ["user", "service", "ts"]
+   * - preserves numbers in identifiers: "encode64" → ["encode", "64"]
    */
   static tokenize(text: string): string[] {
     if (!text) return [];
 
-    // Split by camelCase, snake_case, dots, slashes, and special chars
     const tokens = text
-      .replace(/([a-z])([A-Z])/g, '$1 $2') // camelCase
-      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2') // HTTPServer → HTTP Server
-      .replace(/[_\-./\\]/g, ' ') // snake_case and paths
+      .replace(/([a-z])([A-Z])/g, '$1 $2')           // camelCase
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')      // HTTPServer → HTTP Server
+      .replace(/([a-zA-Z])(\d)/g, '$1 $2')             // encode64 → encode 64
+      .replace(/(\d)([a-zA-Z])/g, '$1 $2')             // 64bit → 64 bit
+      .replace(/[_\-./\\@#$%^&*()\[\]{}<>|]/g, ' ')   // separators
       .toLowerCase()
       .split(/\s+/)
-      .filter(t => t.length > 1); // Remove single chars
+      .filter(t => t.length > 1);
 
-    // Remove common programming words that don't add value
-    const stopwords = new Set(['the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from', 'as', 'is', 'was', 'are', 'be']);
+    const stopwords = new Set([
+      'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to',
+      'for', 'of', 'with', 'by', 'from', 'as', 'is', 'was', 'are', 'be',
+      'it', 'its', 'this', 'that', 'are', 'has', 'had', 'not', 'no',
+    ]);
 
     return tokens.filter(t => !stopwords.has(t));
   }
 
   /**
-   * Calculate Levenshtein distance for fuzzy matching
+   * Levenshtein distance using optimized O(min(m,n)) space
    */
-  static levenshteinDistance(str1: string, str2: string): number {
-    const m = str1.length;
-    const n = str2.length;
-    const dp: number[][] = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
+  static levenshteinDistance(a: string, b: string): number {
+    if (a === b) return 0;
+    if (a.length === 0) return b.length;
+    if (b.length === 0) return a.length;
 
-    for (let i = 0; i <= m; i++) dp[i][0] = i;
-    for (let j = 0; j <= n; j++) dp[0][j] = j;
+    // Ensure 'a' is the shorter string for space efficiency
+    if (a.length > b.length) [a, b] = [b, a];
 
-    for (let i = 1; i <= m; i++) {
-      for (let j = 1; j <= n; j++) {
-        if (str1[i - 1] === str2[j - 1]) {
-          dp[i][j] = dp[i - 1][j - 1];
-        } else {
-          dp[i][j] = Math.min(
-            dp[i - 1][j] + 1,    // deletion
-            dp[i][j - 1] + 1,    // insertion
-            dp[i - 1][j - 1] + 1 // substitution
-          );
-        }
+    const m = a.length;
+    const n = b.length;
+    let prev = Array.from({ length: m + 1 }, (_, i) => i);
+    let curr = new Array<number>(m + 1);
+
+    for (let j = 1; j <= n; j++) {
+      curr[0] = j;
+      for (let i = 1; i <= m; i++) {
+        curr[i] = a[i - 1] === b[j - 1]
+          ? prev[i - 1]
+          : 1 + Math.min(prev[i - 1], prev[i], curr[i - 1]);
       }
+      [prev, curr] = [curr, prev];
     }
 
-    return dp[m][n];
+    return prev[m];
   }
 
-  /**
-   * Check if two strings are similar (fuzzy match)
-   */
-  static isFuzzyMatch(query: string, target: string, threshold: number = 0.7): boolean {
+  static isFuzzyMatch(query: string, target: string, threshold = 0.7): boolean {
     if (!query || !target) return false;
-
-    const distance = this.levenshteinDistance(query.toLowerCase(), target.toLowerCase());
-    const maxLength = Math.max(query.length, target.length);
-    const similarity = 1 - (distance / maxLength);
-
+    const q = query.toLowerCase();
+    const t = target.toLowerCase();
+    const dist = this.levenshteinDistance(q, t);
+    const similarity = 1 - dist / Math.max(q.length, t.length);
     return similarity >= threshold;
   }
 
   /**
-   * Expand query with common variations
-   * "auth" → ["auth", "authenticate", "authentication", "authorized"]
+   * Generate character trigrams for a string.
+   * "hello" → {"hel", "ell", "llo"}
+   */
+  static trigrams(text: string): Set<string> {
+    const t = text.toLowerCase();
+    const result = new Set<string>();
+    for (let i = 0; i <= t.length - 3; i++) result.add(t.slice(i, i + 3));
+    return result;
+  }
+
+  static trigramSimilarity(a: string, b: string): number {
+    if (a.length < 3 || b.length < 3) return a.toLowerCase() === b.toLowerCase() ? 1 : 0;
+    const ta = this.trigrams(a);
+    const tb = this.trigrams(b);
+    let intersection = 0;
+    for (const gram of ta) if (tb.has(gram)) intersection++;
+    return (2 * intersection) / (ta.size + tb.size);
+  }
+
+  /**
+   * Expand query with common programming abbreviations
    */
   static expandQuery(query: string): string[] {
     const expansions: Record<string, string[]> = {
-      'auth': ['auth', 'authenticate', 'authentication', 'authorize', 'authorized', 'authorization'],
-      'config': ['config', 'configuration', 'configure', 'settings'],
-      'init': ['init', 'initialize', 'initialization', 'setup'],
-      'db': ['db', 'database', 'data'],
-      'repo': ['repo', 'repository'],
-      'func': ['func', 'function'],
-      'proc': ['proc', 'process', 'procedure'],
-      'util': ['util', 'utility', 'utilities', 'helper'],
+      'auth': ['auth', 'authenticate', 'authentication', 'authorize', 'authorization'],
+      'config': ['config', 'configuration', 'configure', 'settings', 'options', 'prefs'],
+      'init': ['init', 'initialize', 'initialization', 'setup', 'bootstrap', 'start'],
+      'db': ['db', 'database', 'datastore', 'storage'],
+      'repo': ['repo', 'repository', 'store', 'dao'],
+      'func': ['func', 'function', 'fn', 'method'],
+      'proc': ['proc', 'process', 'procedure', 'handler'],
+      'util': ['util', 'utility', 'utilities', 'helper', 'helpers', 'tools'],
       'mgr': ['mgr', 'manager'],
       'ctrl': ['ctrl', 'controller', 'control'],
-      'svc': ['svc', 'service'],
-      'req': ['req', 'request'],
-      'res': ['res', 'response', 'result'],
-      'err': ['err', 'error'],
-      'msg': ['msg', 'message'],
-      'val': ['val', 'value', 'validate', 'validation'],
-      'temp': ['temp', 'temporary', 'template'],
-      'str': ['str', 'string'],
-      'num': ['num', 'number', 'numeric'],
-      'bool': ['bool', 'boolean'],
-      'obj': ['obj', 'object'],
-      'arr': ['arr', 'array'],
+      'svc': ['svc', 'service', 'srv'],
+      'req': ['req', 'request', 'query'],
+      'res': ['res', 'response', 'result', 'reply'],
+      'err': ['err', 'error', 'exception', 'fault'],
+      'msg': ['msg', 'message', 'notification', 'event'],
+      'val': ['val', 'value', 'validate', 'validation', 'validator'],
+      'temp': ['temp', 'temporary', 'template', 'tpl'],
+      'str': ['str', 'string', 'text'],
+      'num': ['num', 'number', 'numeric', 'int', 'integer', 'float'],
+      'bool': ['bool', 'boolean', 'flag'],
+      'obj': ['obj', 'object', 'entity', 'model'],
+      'arr': ['arr', 'array', 'list', 'collection', 'items'],
       'idx': ['idx', 'index'],
-      'max': ['max', 'maximum'],
-      'min': ['min', 'minimum'],
+      'max': ['max', 'maximum', 'limit', 'cap'],
+      'min': ['min', 'minimum', 'floor'],
+      'conn': ['conn', 'connection', 'socket', 'link'],
+      'ctx': ['ctx', 'context', 'scope'],
+      'fmt': ['fmt', 'format', 'formatter', 'serializer'],
+      'parse': ['parse', 'parser', 'deserialize', 'decode'],
+      'gen': ['gen', 'generate', 'generator', 'builder', 'factory'],
+      'cache': ['cache', 'store', 'memo', 'memoize', 'buffer'],
+      'log': ['log', 'logger', 'logging', 'debug', 'trace'],
+      'test': ['test', 'spec', 'suite', 'assert', 'expect', 'check'],
+      'api': ['api', 'endpoint', 'route', 'handler', 'controller'],
+      'http': ['http', 'request', 'response', 'server', 'client'],
+      'io': ['io', 'input', 'output', 'read', 'write', 'stream'],
+      'chan': ['chan', 'channel', 'queue', 'pipe', 'stream'],
+      'async': ['async', 'await', 'promise', 'future', 'concurrent'],
+      'cmd': ['cmd', 'command', 'action', 'operation'],
+      'evt': ['evt', 'event', 'listener', 'handler', 'subscriber'],
+      'pkg': ['pkg', 'package', 'module', 'lib'],
+      'usr': ['usr', 'user', 'account', 'profile', 'member'],
     };
 
     const lower = query.toLowerCase();
@@ -129,8 +165,7 @@ export class CodeSearchEngine {
   }
 
   /**
-   * BM25 scoring algorithm for ranking search results
-   * Returns score where higher = more relevant
+   * BM25 scoring — higher = more relevant
    */
   static calculateBM25Score(
     queryTokens: string[],
@@ -140,35 +175,41 @@ export class CodeSearchEngine {
     docsWithTerm: Map<string, number>
   ): number {
     const docLength = documentTokens.length;
+    // Build term freq map for this document
+    const tfMap = new Map<string, number>();
+    for (const t of documentTokens) tfMap.set(t, (tfMap.get(t) || 0) + 1);
+
     let score = 0;
-
     for (const queryToken of queryTokens) {
-      // Term frequency in document
-      const tf = documentTokens.filter(t => t === queryToken).length;
-
+      const tf = tfMap.get(queryToken) || 0;
       if (tf === 0) continue;
 
-      // Inverse document frequency
       const docsContaining = docsWithTerm.get(queryToken) || 1;
       const idf = Math.log((totalDocs - docsContaining + 0.5) / (docsContaining + 0.5) + 1);
-
-      // BM25 formula
-      const numerator = tf * (this.BM25_K1 + 1);
-      const denominator = tf + this.BM25_K1 * (1 - this.BM25_B + this.BM25_B * (docLength / avgDocLength));
-
-      score += idf * (numerator / denominator);
+      const norm = this.BM25_K1 * (1 - this.BM25_B + this.BM25_B * docLength / avgDocLength);
+      score += idf * tf * (this.BM25_K1 + 1) / (tf + norm);
     }
 
     return score;
   }
 
   /**
-   * Advanced search that combines multiple strategies:
-   * 1. Exact name matching (highest priority)
-   * 2. Fuzzy name matching
-   * 3. BM25 ranking on tokenized names
-   * 4. Code body search (if enabled)
-   * 5. Comment search (if enabled)
+   * Check if query tokens appear as a consecutive sequence in tokens array
+   */
+  static hasConsecutiveTokens(queryTokens: string[], documentTokens: string[]): boolean {
+    if (queryTokens.length < 2) return false;
+    for (let i = 0; i <= documentTokens.length - queryTokens.length; i++) {
+      let match = true;
+      for (let j = 0; j < queryTokens.length; j++) {
+        if (documentTokens[i + j] !== queryTokens[j]) { match = false; break; }
+      }
+      if (match) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Multi-strategy search combining exact, fuzzy, BM25, trigram, and phrase matching.
    */
   static search(
     query: string,
@@ -181,46 +222,39 @@ export class CodeSearchEngine {
       fuzzyThreshold = 0.7,
       includeCodeBodies = true,
       includeComments = true,
-      boostExactMatches = true,
     } = options;
 
     const queryTokens = this.tokenize(query);
     const expandedTokens = new Set<string>();
-
-    // Expand query tokens
     for (const token of queryTokens) {
-      this.expandQuery(token).forEach(exp => expandedTokens.add(exp));
+      this.expandQuery(token).forEach(e => expandedTokens.add(e));
     }
+    const queryLower = query.toLowerCase();
 
-    const matches: SearchMatch[] = [];
-
-    // Build document frequency map for BM25
+    // Build IDF data for BM25
     const termDocFreq = new Map<string, number>();
     let totalTokenCount = 0;
 
     for (const symbol of allSymbols) {
       const symbolTokens = this.tokenize(symbol.name);
       const uniqueTokens = new Set(symbolTokens);
-
-      for (const token of uniqueTokens) {
-        termDocFreq.set(token, (termDocFreq.get(token) || 0) + 1);
-      }
-
+      for (const token of uniqueTokens) termDocFreq.set(token, (termDocFreq.get(token) || 0) + 1);
       totalTokenCount += symbolTokens.length;
     }
-
     const avgDocLength = allSymbols.length > 0 ? totalTokenCount / allSymbols.length : 1;
 
-    // Search each symbol
+    const matches: SearchMatch[] = [];
+
     for (const symbol of allSymbols) {
       let score = 0;
       const matchReasons: string[] = [];
       const highlights: string[] = [];
-
       const symbolNameLower = symbol.name.toLowerCase();
-      const queryLower = query.toLowerCase();
+      const symbolTokens = this.tokenize(symbol.name);
 
-      // 1. Exact name match (highest score)
+      // ── Name Matching ────────────────────────────────────────────────────────
+
+      // 1. Exact name match
       if (symbolNameLower === queryLower) {
         score += 1000;
         matchReasons.push('exact name match');
@@ -228,104 +262,116 @@ export class CodeSearchEngine {
       }
 
       // 2. Starts with query
-      if (symbolNameLower.startsWith(queryLower)) {
-        score += 500;
+      else if (symbolNameLower.startsWith(queryLower)) {
+        score += 600;
         matchReasons.push('name starts with query');
         highlights.push(symbol.name);
       }
 
       // 3. Contains query as substring
-      if (symbolNameLower.includes(queryLower)) {
-        score += 300;
+      else if (symbolNameLower.includes(queryLower)) {
+        score += 350;
         matchReasons.push('name contains query');
         highlights.push(symbol.name);
       }
 
-      // 4. Fuzzy match on full name
-      if (this.isFuzzyMatch(query, symbol.name, fuzzyThreshold)) {
+      // 4. Trigram name similarity (better than pure fuzzy for longer names)
+      const trigramSim = this.trigramSimilarity(query, symbol.name);
+      if (trigramSim >= 0.5) {
+        score += trigramSim * 300;
+        matchReasons.push(`trigram name similarity: ${(trigramSim * 100).toFixed(0)}%`);
+        highlights.push(symbol.name);
+      }
+
+      // 5. Fuzzy match on full name
+      if (score < 300 && this.isFuzzyMatch(query, symbol.name, fuzzyThreshold)) {
         score += 200;
         matchReasons.push('fuzzy name match');
         highlights.push(symbol.name);
       }
 
-      // 5. BM25 scoring on tokenized name
-      const symbolTokens = this.tokenize(symbol.name);
+      // 6. BM25 on tokenized name
       const bm25Score = this.calculateBM25Score(
-        queryTokens,
-        symbolTokens,
-        avgDocLength,
-        allSymbols.length,
-        termDocFreq
+        queryTokens, symbolTokens, avgDocLength, allSymbols.length, termDocFreq
       );
-
       if (bm25Score > 0) {
-        score += bm25Score * 50; // Scale BM25 to our scoring range
-        matchReasons.push(`tokenized match (BM25: ${bm25Score.toFixed(2)})`);
+        score += bm25Score * 60;
+        matchReasons.push(`BM25: ${bm25Score.toFixed(2)}`);
       }
 
-      // 6. Check expanded query tokens
+      // 7. Phrase bonus — consecutive query tokens in name tokens
+      if (this.hasConsecutiveTokens(queryTokens, symbolTokens)) {
+        score += 150;
+        matchReasons.push('phrase match in name');
+      }
+
+      // 8. Expanded query tokens
       for (const token of expandedTokens) {
-        if (symbolTokens.some(st => st === token || this.isFuzzyMatch(token, st, 0.8))) {
+        if (symbolTokens.some(st => st === token || this.isFuzzyMatch(token, st, 0.85))) {
           score += 30;
-          matchReasons.push(`expanded query match: "${token}"`);
+          matchReasons.push(`expanded token: "${token}"`);
         }
       }
 
-      // 7. Search in code body
+      // ── Code / Comment Search ─────────────────────────────────────────────────
+
+      // 9. Code body search
       if (includeCodeBodies && symbol.code) {
         const codeTokens = this.tokenize(symbol.code);
-
         for (const queryToken of queryTokens) {
-          const matchCount = codeTokens.filter(t =>
-            t === queryToken || this.isFuzzyMatch(queryToken, t, 0.85)
-          ).length;
-
+          const matchCount = codeTokens.filter(t => t === queryToken || this.isFuzzyMatch(queryToken, t, 0.88)).length;
           if (matchCount > 0) {
-            score += matchCount * 10; // Points per occurrence
-            matchReasons.push(`found "${queryToken}" ${matchCount}x in code`);
-
-            // Extract context around match
-            const lines = symbol.code.split('\n');
-            for (const line of lines) {
+            score += Math.min(matchCount * 8, 60); // cap code body boost
+            matchReasons.push(`"${queryToken}" ×${matchCount} in code`);
+            // Extract a relevant highlight line
+            for (const line of symbol.code.split('\n')) {
               if (line.toLowerCase().includes(queryToken)) {
-                highlights.push(line.trim().substring(0, 100));
-                break; // One highlight per symbol is enough
+                highlights.push(line.trim().substring(0, 120));
+                break;
               }
             }
           }
         }
-      }
 
-      // 8. Search in comments (if available)
-      if (includeComments && symbol.docComment) {
-        const commentTokens = this.tokenize(symbol.docComment);
-
-        for (const queryToken of queryTokens) {
-          if (commentTokens.includes(queryToken)) {
-            score += 15;
-            matchReasons.push(`found "${queryToken}" in comment`);
-          }
+        // Phrase in code body
+        if (this.hasConsecutiveTokens(queryTokens, codeTokens)) {
+          score += 40;
+          matchReasons.push('phrase match in code');
         }
       }
 
-      // 9. Type matching
-      if (query.toLowerCase().includes(symbol.type)) {
-        score += 20;
-        matchReasons.push(`type matches: ${symbol.type}`);
+      // 10. Doc comment search
+      if (includeComments && symbol.docComment) {
+        const commentTokens = this.tokenize(symbol.docComment);
+        for (const queryToken of queryTokens) {
+          if (commentTokens.includes(queryToken)) {
+            score += 20;
+            matchReasons.push(`"${queryToken}" in doc`);
+          }
+        }
+        const commentTrigramSim = this.trigramSimilarity(query, symbol.docComment.substring(0, 100));
+        if (commentTrigramSim >= 0.3) {
+          score += commentTrigramSim * 30;
+        }
       }
 
-      // 10. Signature matching
+      // 11. Type matching bonus
+      if (queryLower.includes(symbol.type)) {
+        score += 20;
+        matchReasons.push(`type: ${symbol.type}`);
+      }
+
+      // 12. Signature matching
       if (symbol.signature) {
         const sigTokens = this.tokenize(symbol.signature);
         for (const queryToken of queryTokens) {
           if (sigTokens.includes(queryToken)) {
             score += 25;
-            matchReasons.push(`found "${queryToken}" in signature`);
+            matchReasons.push(`"${queryToken}" in signature`);
           }
         }
       }
 
-      // If we found any match, add it
       if (score > 0) {
         matches.push({
           symbol,
@@ -336,7 +382,6 @@ export class CodeSearchEngine {
       }
     }
 
-    // Sort by score (descending) and limit results
     matches.sort((a, b) => b.score - a.score);
     return matches.slice(0, maxResults);
   }
@@ -347,7 +392,7 @@ export class CodeSearchEngine {
   static searchCodePatterns(
     pattern: string,
     files: FileIndex[],
-    maxResults: number = 20
+    maxResults = 20
   ): Array<{
     filePath: string;
     line: number;
@@ -356,11 +401,8 @@ export class CodeSearchEngine {
     score: number;
   }> {
     const results: Array<{
-      filePath: string;
-      line: number;
-      matchedText: string;
-      context: string;
-      score: number;
+      filePath: string; line: number;
+      matchedText: string; context: string; score: number;
     }> = [];
 
     try {
@@ -368,71 +410,50 @@ export class CodeSearchEngine {
       const queryTokens = this.tokenize(pattern);
 
       for (const file of files) {
-        // Use raw file content if available, fall back to symbol code
         const fullCode = file.content || file.symbols.map(s => s.code).join('\n\n');
         const lines = fullCode.split('\n');
-
-        let match;
         const lineMatches = new Map<number, string[]>();
+        let match: RegExpExecArray | null;
 
-        // Find all matches
         while ((match = regex.exec(fullCode)) !== null) {
           const lineNumber = fullCode.substring(0, match.index).split('\n').length;
-
-          if (!lineMatches.has(lineNumber)) {
-            lineMatches.set(lineNumber, []);
-          }
+          if (!lineMatches.has(lineNumber)) lineMatches.set(lineNumber, []);
           lineMatches.get(lineNumber)!.push(match[0]);
+          // Prevent infinite loop on zero-length matches
+          if (match.index === regex.lastIndex) regex.lastIndex++;
         }
 
-        // Score and add results
-        for (const [lineNumber, matches] of lineMatches.entries()) {
-          if (results.length >= maxResults) break;
+        for (const [lineNumber, matchedTexts] of lineMatches.entries()) {
+          if (results.length >= maxResults * 3) break; // gather more, sort later
 
           const contextStart = Math.max(0, lineNumber - 3);
           const contextEnd = Math.min(lines.length, lineNumber + 3);
-          const context = lines
-            .slice(contextStart, contextEnd)
+          const context = lines.slice(contextStart, contextEnd)
             .map((line, idx) => {
-              const actualLine = contextStart + idx + 1;
-              const marker = actualLine === lineNumber ? '> ' : '  ';
-              return `${marker}${actualLine}: ${line}`;
+              const actual = contextStart + idx + 1;
+              return `${actual === lineNumber ? '> ' : '  '}${actual}: ${line}`;
             })
             .join('\n');
 
-          // Calculate score based on context
-          let score = 100; // Base score
+          let score = 100;
+          const lineText = lines[lineNumber - 1] || '';
 
-          // Boost if match is in function/class definition
-          const lineText = lines[lineNumber - 1];
-          if (lineText && (
-            lineText.includes('function') ||
-            lineText.includes('class') ||
-            lineText.includes('def ') ||
-            lineText.includes('func ')
-          )) {
-            score += 50;
-          }
+          // Boost for definition lines
+          if (/\b(?:function|class|def |func |fn |interface|struct|enum)\b/.test(lineText)) score += 60;
 
-          // Boost if multiple query tokens appear nearby
+          // Boost for multiple query tokens nearby
           const contextTokens = this.tokenize(context);
-          const matchingTokens = queryTokens.filter(qt => contextTokens.includes(qt));
-          score += matchingTokens.length * 10;
+          score += queryTokens.filter(qt => contextTokens.includes(qt)).length * 12;
 
-          results.push({
-            filePath: file.path,
-            line: lineNumber,
-            matchedText: matches.join(', '),
-            context,
-            score,
-          });
+          // Boost for exported/public symbols
+          if (/\b(?:export|public|pub|module\.exports)\b/.test(lineText)) score += 20;
+
+          results.push({ filePath: file.path, line: lineNumber, matchedText: matchedTexts.join(', '), context, score });
         }
       }
 
-      // Sort by score
       results.sort((a, b) => b.score - a.score);
       return results.slice(0, maxResults);
-
     } catch (error) {
       console.error('Pattern search error:', error);
       return [];
@@ -440,27 +461,37 @@ export class CodeSearchEngine {
   }
 
   /**
-   * Find symbols similar to a given symbol (for "related code" features)
+   * Find symbols similar to a given symbol using Jaccard + trigram similarity
    */
-  static findSimilarSymbols(targetSymbol: Symbol, allSymbols: Symbol[], limit: number = 5): SearchMatch[] {
+  static findSimilarSymbols(targetSymbol: Symbol, allSymbols: Symbol[], limit = 5): SearchMatch[] {
+    const targetTokens = this.tokenize(targetSymbol.name + ' ' + (targetSymbol.code || ''));
+    const targetSet = new Set(targetTokens);
+
     const matches: SearchMatch[] = [];
-    const targetTokens = this.tokenize(targetSymbol.name + ' ' + targetSymbol.code);
 
     for (const symbol of allSymbols) {
-      if (symbol === targetSymbol) continue;
+      if (symbol === targetSymbol || symbol.name === targetSymbol.name) continue;
 
-      const symbolTokens = this.tokenize(symbol.name + ' ' + symbol.code);
+      const symbolTokens = this.tokenize(symbol.name + ' ' + (symbol.code || ''));
+      const symbolSet = new Set(symbolTokens);
 
-      // Calculate Jaccard similarity (intersection over union)
-      const intersection = targetTokens.filter(t => symbolTokens.includes(t)).length;
-      const union = new Set([...targetTokens, ...symbolTokens]).size;
-      const similarity = union > 0 ? intersection / union : 0;
+      // Jaccard similarity
+      let intersection = 0;
+      for (const t of targetSet) if (symbolSet.has(t)) intersection++;
+      const union = new Set([...targetSet, ...symbolSet]).size;
+      const jaccard = union > 0 ? intersection / union : 0;
 
-      if (similarity > 0.1) { // At least 10% similar
+      // Trigram name similarity
+      const nameSim = this.trigramSimilarity(targetSymbol.name, symbol.name);
+
+      // Combined score
+      const similarity = (jaccard * 0.7) + (nameSim * 0.3);
+
+      if (similarity > 0.08) {
         matches.push({
           symbol,
           score: similarity * 100,
-          matchReason: [`${(similarity * 100).toFixed(1)}% similar code`],
+          matchReason: [`${(similarity * 100).toFixed(1)}% similar`],
           highlights: [symbol.name],
         });
       }
