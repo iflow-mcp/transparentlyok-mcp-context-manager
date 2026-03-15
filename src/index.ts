@@ -125,7 +125,7 @@ function trackUsage(toolName: string, responseText: string, referencedFiles: str
 const tools: Tool[] = [
   {
     name: 'index_repository',
-    description: '🔧 REQUIRED FIRST STEP: Index or re-index the repository to enable all context-manager tools. Uses cached index if files haven\'t changed. ALWAYS call this when starting work on a repository or if files have changed significantly. Automatically skips build artifacts (bin, obj, node_modules, dist, etc.) and large generated files. Large repos (100k+ LOC) may take 30-120s on first index; subsequent calls use the cache.',
+    description: '🔧 REQUIRED FIRST STEP: Index or re-index the repository to enable all context-manager tools. Supports 22 languages: TypeScript, JavaScript, Python, Go, Rust, Java, C/C++, C#, F#, VB.NET, Ruby, PHP, Swift, Kotlin, Scala, Shell, PowerShell, SQL, Dart, Elixir, Zig, R. Automatically skips build artifacts (bin, obj, node_modules, dist, TestResults, etc.) and large generated files. Uses an incremental cache — only re-indexes files that changed since last run. First index of a large repo (100k+ LOC) may take 30–120s; subsequent runs are near-instant.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -375,15 +375,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const forceReindex = (args as any).forceReindex || false;
         await indexer.indexRepository(path, forceReindex);
         const stats = indexer.getStats();
+
+        // Language breakdown sorted by file count
+        const langLines = Object.entries(stats.byLanguage)
+          .sort((a, b) => b[1] - a[1])
+          .map(([lang, count]) => `  ${lang}: ${count} file${count !== 1 ? 's' : ''}`)
+          .join('\n');
+
         const skippedParts: string[] = [];
         if (stats.skippedLarge > 0) skippedParts.push(`${stats.skippedLarge} too large (>512KB)`);
         if (stats.skippedUnsupported > 0) skippedParts.push(`${stats.skippedUnsupported} unsupported type`);
         const skippedLine = skippedParts.length > 0 ? `\nSkipped: ${skippedParts.join(', ')}` : '';
+
         return {
           content: [
             {
               type: 'text',
-              text: `Repository indexed successfully.\nFiles: ${stats.totalFiles}\nSymbols: ${stats.totalSymbols}${skippedLine}`,
+              text: `Repository indexed successfully.\nFiles: ${stats.totalFiles}\nSymbols: ${stats.totalSymbols}${skippedLine}\n\nLanguages:\n${langLines}`,
             },
           ],
         };

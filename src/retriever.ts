@@ -503,10 +503,12 @@ export class ContextRetriever {
 
     try {
       const entries = await fs.readdir(dirPath, { withFileTypes: true });
-      const filtered = entries.filter((e) => {
-        const name = e.name;
-        return !name.startsWith('.') && name !== 'node_modules' && name !== 'dist';
-      });
+      const TREE_EXCLUDE = new Set([
+        'node_modules', 'dist', 'build', '.git', '.vs', 'bin', 'obj',
+        '__pycache__', 'target', '.gradle', 'vendor', 'packages',
+        'TestResults', 'publish', 'artifacts', '.next', '.nuxt', '.cache',
+      ]);
+      const filtered = entries.filter((e) => !TREE_EXCLUDE.has(e.name));
 
       for (let i = 0; i < filtered.length; i++) {
         const entry = filtered[i];
@@ -525,19 +527,39 @@ export class ContextRetriever {
             newPrefix
           );
         } else {
-          const ext = path.extname(entry.name);
+          const ext = path.extname(entry.name).toLowerCase();
           result += `${prefix}${marker}${entry.name}`;
 
-          // Add file type indicator
-          if (['.ts', '.tsx', '.js', '.jsx'].includes(ext)) {
-            result += ' (TS/JS)';
-          } else if (ext === '.py') {
-            result += ' (Python)';
-          } else if (ext === '.go') {
-            result += ' (Go)';
-          } else if (['.json', '.yaml', '.yml'].includes(ext)) {
-            result += ' (Config)';
-          }
+          // Add language indicator for known source files
+          const langTag: Record<string, string> = {
+            '.ts': 'TS', '.tsx': 'TS', '.mts': 'TS', '.cts': 'TS',
+            '.js': 'JS', '.jsx': 'JS', '.mjs': 'JS', '.cjs': 'JS',
+            '.py': 'Python', '.pyw': 'Python',
+            '.go': 'Go',
+            '.rs': 'Rust',
+            '.java': 'Java',
+            '.c': 'C', '.h': 'C',
+            '.cpp': 'C++', '.cc': 'C++', '.cxx': 'C++', '.hpp': 'C++',
+            '.cs': 'C#',
+            '.fs': 'F#', '.fsx': 'F#',
+            '.vb': 'VB',
+            '.lua': 'Lua', '.luau': 'Lua',
+            '.rb': 'Ruby', '.rake': 'Ruby',
+            '.php': 'PHP',
+            '.swift': 'Swift',
+            '.kt': 'Kotlin', '.kts': 'Kotlin',
+            '.scala': 'Scala',
+            '.sh': 'Shell', '.bash': 'Shell', '.zsh': 'Shell',
+            '.ps1': 'PS', '.psm1': 'PS', '.psd1': 'PS',
+            '.sql': 'SQL',
+            '.dart': 'Dart',
+            '.ex': 'Elixir', '.exs': 'Elixir',
+            '.zig': 'Zig',
+            '.r': 'R',
+            '.json': 'JSON', '.yaml': 'YAML', '.yml': 'YAML', '.toml': 'TOML',
+          };
+
+          if (langTag[ext]) result += ` (${langTag[ext]})`;
 
           result += '\n';
         }
